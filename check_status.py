@@ -295,6 +295,7 @@ def check_mesoSPIM_imaging():
             elif dataset.imaging_status == "needs_attention":
                 dataset.check_imaging_progress()
         except Exception:
+            log.error(traceback.format_exc())
             print(traceback.format_exc())
             continue
 
@@ -344,7 +345,13 @@ def check_mesoSPIM_imaging():
                 post_mesospim_usage(dataset)
             if dataset.imaging_status == 'in_progress':
                 dataset.check_imaging_progress()
+            elif dataset.imaging_status == "finished" and dataset.processing_status == "not_started":
+                dataset.start_processing()
+                dataset.update_processing_status('in_progress')
+                log.info(f"Updated processing status to in_progress for {file_path}")
+                dataset.send_message('processing_started')
         except Exception:
+            log.error(traceback.format_exc())
             print(traceback.format_exc())
             continue
 def list_jobs(user):

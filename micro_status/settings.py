@@ -68,6 +68,16 @@ MOVE_TIMES = {'start': 17, 'stop': 6}
 
 MESOSPIM_AUTO_STITCH_FOLDER = "/CBI_FastStore/tmp/stitch_jobs"
 MOVE_JOBS_DIR = "/CBI_FastStore/tmp/move_jobs"
+
+# Incremental MAX previews generated while MesoSPIM imaging is in progress.
+# Each MAX tile is downscaled into its own PNG and placed on a per-channel
+# grid composite; both are overwritten as new MAX files appear.
+MESOSPIM_MAXIP_PREVIEW_PYTHON = '/h20/home/lab/miniconda3/envs/peace/bin/python'
+MESOSPIM_MAXIP_PREVIEW_DIRNAME = 'png_maxips'
+MESOSPIM_MAXIP_PREVIEW_DOWNSCALE = 4
+# A MAX file must be at least this old before it is treated as fully written.
+MESOSPIM_MAXIP_COMPLETE_AGE_SECONDS = 500
+
 NEW_DATASET_MARKER_FILENAME = ".microstatus.json"
 TRASH_TIMESTAMP_MARKER_SUFFIX = ".trash_moved_at"
 

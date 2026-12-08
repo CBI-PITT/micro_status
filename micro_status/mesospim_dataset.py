@@ -1,9 +1,11 @@
+import csv
 import json
 import logging
 import os
 import re
 import subprocess
 import sqlite3
+import time
 from datetime import datetime
 from glob import glob
 
@@ -82,6 +84,8 @@ class MesoSPIMDataset(Dataset):
             con.close()
             # log.info(f"Channels: {self.channels}, Tiles: {self.tiles_total}")
 
+        self.ensure_grid_size()
+
         if self.instrument_id:
             con = sqlite3.connect(DB_LOCATION)
             cur = con.cursor()
@@ -95,6 +99,7 @@ class MesoSPIMDataset(Dataset):
         # log.info(f"Resolution (XY) {self.resolution_xy}, resolution (Z) {self.resolution_z}")
 
     def check_imaging_progress(self):
+        self.update_maxip_previews()
         if self.tiles_total:
             files = self.tile_files
             tiles_imaged = len(files)
@@ -298,6 +303,11 @@ class MesoSPIMDataset(Dataset):
 
     @property
     def grid_size(self):
+        if self.tiles_y and self.tiles_x:
+            return int(self.tiles_y), int(self.tiles_x)
+        return self._grid_size_from_metadata()
+
+    def _grid_size_from_metadata(self):
         rows = None
         columns = None
 
@@ -328,6 +338,186 @@ class MesoSPIMDataset(Dataset):
                 columns = len(x_positions)
         return rows, columns
 
+    def _grid_size_from_acq_table(self):
+        """Grid size from the planned acquisition table, which is written at
+        acquisition start (before all tile metadata files exist)."""
+        acq_table_path = os.path.join(self.path_on_fast_store, 'acq_table.csv')
+        if not os.path.isfile(acq_table_path):
+            return None, None
+        try:
+            with open(acq_table_path, 'r', newline='') as f:
+                acquisitions = list(csv.DictReader(f))
+        except (OSError, csv.Error) as e:
+            log.warning(f"Could not read acq_table.csv for {self.path_on_fast_store}: {e}")
+            return None, None
+
+        def positions_from(rows):
+            x_positions = set()
+            y_positions = set()
+            for row in rows:
+                try:
+                    x_positions.add(float(row['x_pos']))
+                    y_positions.add(float(row['y_pos']))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            return x_positions, y_positions
+
+        max_rows = [r for r in acquisitions if str(r.get('processing', '')).strip().upper() == 'MAX']
+        x_positions, y_positions = positions_from(max_rows)
+        if not x_positions or not y_positions:
+            x_positions, y_positions = positions_from(acquisitions)
+        if not x_positions or not y_positions:
+            return None, None
+        return len(y_positions), len(x_positions)
+
+    def _max_maxip_tile_index(self):
+        max_tile_index = None
+        for file_path in self.maxip_files:
+            match = re.search(self.tile_name_pattern, os.path.basename(file_path))
+            if match:
+                tile_index = int(match.group(1))
+                max_tile_index = tile_index if max_tile_index is None else max(max_tile_index, tile_index)
+        return max_tile_index
+
+    def _planned_grid_size(self):
+        rows, cols = self._grid_size_from_acq_table()
+        max_tile_index = self._max_maxip_tile_index()
+        if rows and cols and (max_tile_index is None or rows * cols >= max_tile_index + 1):
+            return rows, cols
+        return self._grid_size_from_metadata()
+
+    def ensure_grid_size(self):
+        if self.tiles_x and self.tiles_y:
+            return
+        rows, cols = self._planned_grid_size()
+        if not rows or not cols:
+            return
+        con = sqlite3.connect(DB_LOCATION)
+        cur = con.cursor()
+        cur.execute(
+            f'UPDATE dataset SET tiles_x = {int(cols)}, tiles_y = {int(rows)} WHERE id={self.db_id}'
+        )
+        con.commit()
+        con.close()
+        self.tiles_x = int(cols)
+        self.tiles_y = int(rows)
+        log.info(f"Grid size (tiles_x x tiles_y): {self.tiles_x} x {self.tiles_y}")
+
+    @property
+    def maxip_pattern(self):
+        if self.file_type == "ome.zarr":
+            return os.path.join(self.path_on_fast_store, 'MAX_*.ome.zarr.tif')
+        return os.path.join(self.path_on_fast_store, 'MAX_*.btf.tiff')
+
+    @property
+    def maxip_files(self):
+        if not os.path.exists(self.path_on_fast_store):
+            return []
+        return sorted(glob(self.maxip_pattern))
+
+    @property
+    def png_maxips_dir(self):
+        return os.path.join(self.path_on_fast_store, MESOSPIM_MAXIP_PREVIEW_DIRNAME)
+
+    @property
+    def preview_state_path(self):
+        return os.path.join(self.png_maxips_dir, '.preview_state.json')
+
+    def _load_preview_state(self):
+        try:
+            with open(self.preview_state_path, 'r') as f:
+                state = json.load(f)
+            if isinstance(state, dict):
+                return state
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_preview_state(self, state):
+        try:
+            os.makedirs(self.png_maxips_dir, exist_ok=True)
+            tmp_path = self.preview_state_path + '.tmp'
+            with open(tmp_path, 'w') as f:
+                json.dump(state, f)
+            os.replace(tmp_path, self.preview_state_path)
+        except OSError as e:
+            log.warning(f"Could not save MAX preview state for {self.path_on_fast_store}: {e}")
+
+    def update_maxip_previews(self):
+        """Generate per-tile MAX PNGs and per-channel grid composites while
+        imaging is in progress, and warn about persistently zero-size MAX files."""
+        if not os.path.isdir(self.path_on_fast_store):
+            return
+        self.ensure_grid_size()
+        maxip_files = self.maxip_files
+        if not maxip_files:
+            return
+
+        now = time.time()
+        state = self._load_preview_state()
+        zero_warned = state.get('zero_warned')
+        if not isinstance(zero_warned, dict):
+            zero_warned = {}
+        state_changed = False
+        complete_files = []
+
+        for file_path in maxip_files:
+            file_name = os.path.basename(file_path)
+            try:
+                stat = os.stat(file_path)
+            except OSError:
+                continue
+            if stat.st_size == 0:
+                if (now - stat.st_mtime >= MESOSPIM_MAXIP_COMPLETE_AGE_SECONDS
+                        and not zero_warned.get(file_name)):
+                    self.send_message('zero_size_maxip', detail=file_name)
+                    zero_warned[file_name] = True
+                    state_changed = True
+                continue
+            if file_name in zero_warned:
+                del zero_warned[file_name]
+                state_changed = True
+            if now - stat.st_mtime >= MESOSPIM_MAXIP_COMPLETE_AGE_SECONDS:
+                complete_files.append(file_path)
+
+        if state_changed:
+            state['zero_warned'] = zero_warned
+            self._save_preview_state(state)
+
+        if not complete_files:
+            return
+
+        rows, cols = self.grid_size
+        if not rows or not cols:
+            log.warning(f"Cannot determine grid size for MAX previews: {self.path_on_fast_store}")
+            return
+
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'preview_maxips.py')
+        cmd = [
+            MESOSPIM_MAXIP_PREVIEW_PYTHON,
+            script_path,
+            '--path', self.path_on_fast_store,
+            '--file-type', self.file_type,
+            '--rows', str(rows),
+            '--cols', str(cols),
+            '--order', 'col-major',
+            '--stage-direction-y', '1',
+            '--stage-direction-x', '1',
+            '--outdir', self.png_maxips_dir,
+            '--downscale', str(MESOSPIM_MAXIP_PREVIEW_DOWNSCALE),
+            '--complete-age', str(MESOSPIM_MAXIP_COMPLETE_AGE_SECONDS),
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+        except OSError as e:
+            log.error(f"ERROR launching MAX preview generation for {self.path_on_fast_store}: {e}")
+            return
+        if result.stdout.strip():
+            log.info(result.stdout.strip())
+        if result.returncode != 0:
+            log.error(f"MAX preview generation failed for {self.path_on_fast_store} "
+                      f"(rc={result.returncode}): {result.stderr.strip()}")
+
     def stitch_maxips(self):
         from pathlib import Path
         rows, cols = self.grid_size
@@ -356,6 +546,7 @@ class MesoSPIMZarrDataset(MesoSPIMDataset):
         super()._specific_setup(**kwargs)
 
     def check_imaging_progress(self):
+        self.update_maxip_previews()
         xml_file_pattern = "*.ome.zarr.xml"
         xml_files = sorted(glob(os.path.join(self.path_on_fast_store, xml_file_pattern)))
         if len(xml_files):
@@ -488,9 +679,10 @@ class MesoSPIMZarrDataset(MesoSPIMDataset):
     def start_processing(self):
         log.info(f"Queuing processing for {self.path_on_fast_store}")
         cmd = [
-            '/h20/home/lab/miniconda3/envs/mesospim_dev/bin/python',
-            '/h20/home/lab/src/mesospim_utils_v0.1/mesospim_utils/automated.py',
-            # '/h20/home/lab/src/mesospim_utils_zarr/mesospim_utils/mesospim_utils/automated.py',
+            # '/h20/home/lab/miniconda3/envs/mesospim_dev/bin/python',
+            '/h20/home/lab/miniconda3/bin/uv', 'run', '--project', '/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_utils', 'python', '-u',
+            # '/h20/home/lab/src/mesospim_utils_v0.1/mesospim_utils/automated.py',
+            "/h20/home/lab/src/mesospim_utils_zarrv3/mesospim_utils/mesospim_utils/automated.py",
             'automated-method-slurm',
             self.path if ' ' not in self.path else f'"{self.path}"',
             '--final-file-type', 'ims'

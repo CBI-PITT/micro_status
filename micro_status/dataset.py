@@ -187,7 +187,7 @@ class Dataset:
         con.commit()
         con.close()
 
-    def send_message(self, msg_type):
+    def send_message(self, msg_type, detail=None):
         log.info("---------------------Sending message------------------------")
         msg_map = {
             'imaging_started': "Imaging of {} {} {} *_started_*",
@@ -202,6 +202,7 @@ class Dataset:
             'denoising_stuck': "*WARNING: Denoising of {} {} {} could be stuck. Check CBPy.*",
             'ims_build_stuck': "*WARNING: Building of Imaris file for {} {} {} seems to be stuck.*",
             'broken_tiff_file': "*WARNING: Broken tiff file in {} {} {} z-layer {}*",
+            'zero_size_maxip': "*WARNING: Zero-size MAX image for {} {} {}: {}*",
             'built_ims': "Imaris file built for {} {} {}. Check it out at {}",
             'ignoring_demo_dataset': "Ignoring demo dataset {} {} {}",
             'requeue_ims': "Requeuing ims build task for {} {} {}",
@@ -212,6 +213,8 @@ class Dataset:
         }
         if msg_type in ['imaging_paused', 'broken_tiff_file']:
             msg_text = msg_map[msg_type].format(self.pi, self.cl_number, self.name, self.z_layers_current)
+        elif msg_type == 'zero_size_maxip':
+            msg_text = msg_map[msg_type].format(self.pi, self.cl_number, self.name, detail)
         elif msg_type == 'built_ims':
             self.imaris_file_path = self.full_path_to_imaris_file
             self.update_db_field('imaris_file_path', self.full_path_to_imaris_file)
